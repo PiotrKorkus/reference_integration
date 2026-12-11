@@ -1,0 +1,154 @@
+# Temporary test on a fork: runs the docs-deploy job of test_and_docs.yml (copied below
+# verbatim) against a tiny fake site, to check the Pages deployment without the docs build.
+name: Pages deploy test
+on:
+  push:
+    branches: [pages-deploy-test]
+permissions:
+  contents: read
+jobs:
+  test_and_docs:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Build fake documentation
+        run: |
+          mkdir -p _build
+          echo "run=${{ github.run_id }} attempt=${{ github.run_attempt }} sha=${{ github.sha }}" > _build/marker.txt
+          echo '<!DOCTYPE html><html><body><p>Pages deploy test</p></body></html>' > _build/index.html
+          tar -cf github-pages.tar _build
+      - name: Upload documentation artifact
+        uses: actions/upload-artifact@604373da6381bf24206979c74d06a550515601b9 # v4.4.1
+        with:
+          name: github-pages-${{ github.event.pull_request.head.sha || github.sha }}
+          path: github-pages.tar
+          retention-days: 1
+          overwrite: true
+  docs-deploy:
+    name: Deploy Documentation to GitHub Pages
+    runs-on: ${{ vars.REPO_RUNNER_LABELS && fromJSON(vars.REPO_RUNNER_LABELS) || 'ubuntu-24.04' }}
+    needs: test_and_docs
+    # Same group as the daily maintenance workflow (daily.yml): both push to
+    # gh-pages, so they must not run concurrently.
+    concurrency:
+      group: docs-publish
+      cancel-in-progress: false
+      queue: max
+    permissions:
+      pages: write
+      id-token: write
+      contents: write
+      pull-requests: write
+    steps:
+      - name: Ensure gh-pages branch exists with initial files
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -e
+          if ! git ls-remote --exit-code --heads "https://x-access-token:${GH_TOKEN}@github.com/${REPO}.git" gh-pages; then
+            echo "gh-pages branch does not exist. Creating it..."
+            git clone --depth=1 "https://x-access-token:${GH_TOKEN}@github.com/${REPO}.git" repo
+            cd repo
+            git fetch origin main --depth=1
+            AUTHOR_NAME=$(git log origin/main -1 --pretty=format:'%an')
+            AUTHOR_EMAIL=$(git log origin/main -1 --pretty=format:'%ae')
+            git config user.name "$AUTHOR_NAME"
+            git config user.email "$AUTHOR_EMAIL"
+            echo "Using commit identity: $AUTHOR_NAME <$AUTHOR_EMAIL>"
+
+            git checkout --orphan gh-pages
+            git rm -rf . || true
+            REPO_NAME=$(basename "${REPO}")
+            OWNER_NAME="${REPO%%/*}"
+
+            touch versions.json
+            echo "[" > versions.json
+            echo "  {" >> versions.json
+            echo "    \"version\": \"main\"," >> versions.json
+            echo "    \"url\": \"https://${OWNER_NAME}.github.io/${REPO_NAME}/main/\"" >> versions.json
+            echo "  }" >> versions.json
+            echo "]" >> versions.json
+
+            touch index.html
+            echo '<!DOCTYPE html>' > index.html
+            echo '<html lang="en">' >> index.html
+            echo '<head>' >> index.html
+            echo '    <meta charset="UTF-8">' >> index.html
+            echo '    <meta http-equiv="refresh" content="0; URL=main/">' >> index.html
+            echo '    <title>Redirecting...</title>' >> index.html
+            echo '</head>' >> index.html
+            echo '<body>' >> index.html
+            echo '    <p>If you are not redirected, <a href="main/">click here</a>.</p>' >> index.html
+            echo '</body>' >> index.html
+            echo '</html>' >> index.html
+
+            touch .nojekyll
+            git add versions.json index.html .nojekyll
+            git commit -m "Initialize gh-pages branch with versions.json and index.html"
+            git push origin gh-pages
+            cd ..
+            rm -rf repo
+          else
+            echo "gh-pages branch exists. Skipping creation."
+          fi
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Download documentation artifact
+        uses: actions/download-artifact@v4.1.8
+        with:
+          name: github-pages-${{ github.event.pull_request.head.sha || github.sha }}
+      - name: Untar documentation artifact
+        run: mkdir -p extracted_docs && tar -xf github-pages.tar -C extracted_docs
+      - name: Deploy 🚀
+        id: pages-deployment
+        uses: eclipse-score/cicd-workflows/.github/actions/deploy-versioned-pages@main
+        with:
+          source_folder: extracted_docs/_build
+          # Only push to gh-pages and comment on the PR; the steps below deploy Pages.
+          deployment_type: legacy
+      # deploy-versioned-pages deploys with actions/deploy-pages, whose build version is always
+      # GITHUB_SHA, i.e. main's HEAD for every pull_request_target run. Pages can drop a deployment
+      # that reuses the build version of an earlier one, and deploy-pages then polls the earlier
+      # deployment and reports success. Deploy with a build version unique to this run attempt,
+      # and by artifact ID, so a re-run is not stopped by the previous attempt's artifact.
+      - name: Checkout gh-pages branch
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: gh-pages
+          path: gh-pages-content
+      - name: Upload Pages artifact
+        id: pages-artifact
+        uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5.0.0
+        with:
+          path: gh-pages-content
+      - name: Deploy to GitHub Pages
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        env:
+          ARTIFACT_ID: ${{ steps.pages-artifact.outputs.artifact_id }}
+          BUILD_VERSION: ${{ github.event.pull_request.head.sha || github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+        with:
+          script: |
+            const { data: created } = await github.request('POST /repos/{owner}/{repo}/pages/deployments', {
+              ...context.repo,
+              artifact_id: Number(process.env.ARTIFACT_ID),
+              pages_build_version: process.env.BUILD_VERSION,
+              oidc_token: await core.getIDToken(),
+            });
+            const id = created.id || created.status_url.split('/').pop();
+            core.info(`Created Pages deployment ${id} for build version ${process.env.BUILD_VERSION}`);
+            const failed = ['deployment_failed', 'deployment_content_failed', 'deployment_cancelled', 'deployment_lost'];
+            const deadline = Date.now() + 10 * 60 * 1000;
+            while (Date.now() < deadline) {
+              await new Promise((resolve) => setTimeout(resolve, 5000));
+              let status;
+              try {
+                ({ data: { status } } = await github.request('GET /repos/{owner}/{repo}/pages/deployments/{id}', { ...context.repo, id }));
+              } catch (error) {
+                core.warning(`Getting the Pages deployment status failed, retrying: ${error.message}`);
+                continue;
+              }
+              core.info(`Pages deployment status: ${status}`);
+              if (status === 'succeed') return;
+              if (failed.includes(status)) return core.setFailed(`Pages deployment ${id} ended with ${status}`);
+            }
+            core.setFailed(`Pages deployment ${id} did not finish within 10 minutes`);
